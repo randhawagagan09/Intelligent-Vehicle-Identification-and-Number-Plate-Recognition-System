@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Vehicle Monitoring Dashboard</title><link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}"></head>
+<body><header class="topbar"><div><div class="eyebrow">YOLO11 · Custom plate model · EasyOCR</div><h1>Smart Vehicle Monitoring</h1><p>Signed in as {{ current_user.email }}</p></div><form method="post" action="{{ url_for('logout') }}"><button class="secondary-button" type="submit">Log out</button></form></header>
+<main class="container">
+<section class="stats"><article class="stat"><span>Your recorded events</span><strong>{{ total }}</strong></article><article class="stat"><span>Recognized plates</span><strong>{{ recognized }}</strong></article><article class="stat"><span>Monitoring</span><strong>{{ 'On' if monitoring else 'Off' }}</strong></article></section>
+<section class="panel target-panel"><div class="target-heading"><div><h2>Your camera and target</h2><p>Allow camera access, choose one of your device's cameras, and set the exact plate to monitor.</p></div><span id="monitorState" class="status {{ 'recognized' if monitoring else 'needs_review' }}">{{ 'Monitoring enabled' if monitoring else 'Monitoring stopped' }}</span></div>
+<div class="search-form"><label for="cameraSelect">Choose your camera</label><div class="search-row"><select id="cameraSelect"><option value="">Select camera</option></select><button id="refreshCameras" class="secondary-button" type="button">Refresh cameras</button></div>
+<label for="targetPlate">Target registration number</label><div class="search-row"><input id="targetPlate" value="{{ target }}" maxlength="20" placeholder="e.g. DL7CQ1939"><button id="saveTarget" type="button">Save target</button></div>
+<div class="engine-buttons"><button id="startCamera" type="button">Start monitoring</button><button id="stopCamera" class="secondary-button" type="button">Stop monitoring</button></div><div id="notice" class="notice neutral">Camera access requires HTTPS (Render provides HTTPS) and your permission.</div></div>
+<div class="camera-feed-wrap" style="margin-top:18px"><video id="cameraVideo" autoplay muted playsinline style="width:100%;display:block;max-height:480px;object-fit:contain;background:#101827"></video><div id="cameraPlaceholder" class="camera-feed-overlay"><strong>Your camera preview will appear here</strong><span>Select a camera and click Start monitoring.</span></div></div>
+<p class="hint">The camera preview stays in your browser. Frames are sent to the server for AI analysis only while monitoring is active. Use cameras and vehicle images only when you have authorization.</p></section>
+<section class="panel"><div class="section-heading"><div><h2>Your captured events</h2><p>Only records belonging to your account are shown.</p></div></div>
+<form action="{{ url_for('dashboard') }}" method="get" class="search-form"><label for="searchPlate">Search your saved records</label><div class="search-row"><input id="searchPlate" name="plate" value="{{ query }}" placeholder="Enter exact registration"><button type="submit">Search</button></div></form>
+{% if events %}<div class="table-wrap"><table><thead><tr><th>Event</th><th>Registration</th><th>Date &amp; time</th><th>Status</th><th>Target</th><th>Evidence</th></tr></thead><tbody>{% for e in events %}<tr><td>#{{ e.id }}</td><td><strong class="plate">{{ e.registration_number or 'Not recognized' }}</strong></td><td>{{ e.event_time.strftime('%Y-%m-%d %H:%M:%S') }}</td><td>{{ e.status }}</td><td>{{ 'Exact match' if e.target_match else '—' }}</td><td class="evidence"><a href="{{ url_for('event_image',event_id=e.id,field='vehicle') }}" target="_blank">Vehicle</a> · <a href="{{ url_for('event_image',event_id=e.id,field='plate') }}" target="_blank">Plate crop</a></td></tr>{% endfor %}</tbody></table></div>{% else %}<div class="empty"><h3>No saved events yet</h3><p>Start camera monitoring to begin capturing actual detections.</p></div>{% endif %}</section>
+<footer>Multi-user prototype · Each account has separate targets and event records. Use an appropriate retention policy for captured images and number plates.</footer></main>
+<script>
+(() => {
+ const video=document.getElementById('cameraVideo'), select=document.getElementById('cameraSelect'), note=document.getElementById('notice'), placeholder=document.getElementById('cameraPlaceholder');
+ const targetInput=document.getElementById('targetPlate'); let stream=null, timer=null, busy=false, audioCtx=null;
+ const say=t=>note.textContent=t;
+ async function listCameras(){
+   if(!navigator.mediaDevices?.getUserMedia){say('This browser does not support camera access.');return;}
+   try{
+     // Permission first so browsers reveal camera labels.
+     const permission=await navigator.mediaDevices.getUserMedia({video:true,audio:false});
+     permission.getTracks().forEach(t=>t.stop());
+     const devices=await navigator.mediaDevices.enumerateDevices();
+     const cameras=devices.filter(d=>d.kind==='videoinput'); select.innerHTML='';
+     cameras.forEach((c,i)=>{const o=document.createElement('option');o.value=c.deviceId;o.textContent=c.label||`Camera ${i+1}`;select.appendChild(o);});
+     if(!cameras.length) say('No camera found. Connect a camera and refresh.');
+     else say(`${cameras.length} camera(s) available. Select one and start monitoring.`);
+   }catch(e){say('Camera permission was denied or no camera is available: '+e.message);}
+ }
+ async function saveTarget(){
+   const r=await fetch('/api/target',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({plate:targetInput.value})});
+   const d=await r.json(); if(!r.ok||!d.ok)throw new Error(d.error||'Could not save target.');
+   document.getElementById('monitorState').textContent=d.monitoring?'Monitoring enabled':'Monitoring stopped';
+   document.getElementById('monitorState').className='status '+(d.monitoring?'recognized':'needs_review');
+   return d;
+ }
+ async function processFrame(){
+   if(!stream||busy)return; busy=true;
+   try{
+     const canvas=document.createElement('canvas'); canvas.width=640; canvas.height=360;
+     canvas.getContext('2d').drawImage(video,0,0,640,360);
+     const frame=canvas.toDataURL('image/jpeg',0.72);
+     const response=await fetch('/api/process-frame',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({frame})});
+     const data=await response.json();
+     if(!response.ok||!data.ok)throw new Error(data.error||'Frame processing error');
+     const r=data.result||{};
+     if(r.target_match){say('TARGET MATCH: '+r.plate+' — event saved.');beep();}
+     else if(r.saved){say('Saved captured plate: '+(r.plate||'recognized'));}
+     else if(r.message)say(r.message);
+   }catch(e){say(e.message);}
+   finally{busy=false;}
+ }
+ function beep(){
+   try{const C=window.AudioContext||window.webkitAudioContext;if(!C)return;audioCtx=audioCtx||new C();const o=audioCtx.createOscillator(),g=audioCtx.createGain();o.frequency.value=880;g.gain.value=.12;o.connect(g);g.connect(audioCtx.destination);o.start();o.stop(audioCtx.currentTime+.3);}catch(_){}
+ }
+ async function start(){
+   try{
+     const target=await saveTarget(); if(!target.monitoring)throw new Error('Enter a target registration number first.');
+     if(!select.value)await listCameras(); if(!select.value)throw new Error('Select an available camera.');
+     if(stream)stream.getTracks().forEach(t=>t.stop());
+     stream=await navigator.mediaDevices.getUserMedia({video:{deviceId:{exact:select.value},width:{ideal:1280},height:{ideal:720}},audio:false});
+     video.srcObject=stream; await video.play(); placeholder.hidden=true;
+     if(timer)clearInterval(timer); timer=setInterval(processFrame,2000); say('Monitoring started. Sending one frame approximately every 2 seconds for AI analysis.');
+   }catch(e){say(e.message);}
+ }
+ function stop(){if(timer)clearInterval(timer);timer=null;if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;placeholder.hidden=false;fetch('/api/target',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({plate:''})}).catch(()=>{});say('Camera monitoring stopped.');}
+ document.getElementById('refreshCameras').addEventListener('click',listCameras);
+ document.getElementById('saveTarget').addEventListener('click',async()=>{try{const d=await saveTarget();say(d.message);}catch(e){say(e.message);}});
+ document.getElementById('startCamera').addEventListener('click',start);
+ document.getElementById('stopCamera').addEventListener('click',stop);
+ window.addEventListener('beforeunload',()=>{if(timer)clearInterval(timer);if(stream)stream.getTracks().forEach(t=>t.stop());});
+ listCameras();
+})();
+</script></body></html>

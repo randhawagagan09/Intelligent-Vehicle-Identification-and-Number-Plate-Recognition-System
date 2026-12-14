@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: vehicle-number-plate-system
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --workers 1 --threads 4 --timeout 180
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.11
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: vehicle-events-db
+          property: connectionString
+      - key: UPLOAD_DIR
+        value: /var/data/user_uploads
+    disk:
+      name: vehicle-evidence
+      mountPath: /var/data
+      sizeGB: 5
+
+databases:
+  - name: vehicle-events-db
+    plan: basic-256mb

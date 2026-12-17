@@ -4,16 +4,14 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import requests
 from flask import Flask, render_template, request, redirect, url_for, flash, jsonify, send_from_directory
 from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
 from flask_sqlalchemy import SQLAlchemy
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
-from ultralytics import YOLO
-import easyocr
 
 BASE_DIR = Path(__file__).resolve().parent
-MODEL_DIR = BASE_DIR / "models"
 UPLOAD_DIR = Path(os.environ.get("UPLOAD_DIR", BASE_DIR / "user_uploads"))
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -25,6 +23,10 @@ if database_url.startswith("postgres://"):
 app.config["SQLALCHEMY_DATABASE_URI"] = database_url
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 app.config["MAX_CONTENT_LENGTH"] = 3 * 1024 * 1024
+
+# Remote AI inference service (Kaggle + ngrok for the demo).
+AI_API_URL = os.environ.get("AI_API_URL", "").strip()
+AI_API_KEY = os.environ.get("AI_API_KEY", "").strip()
 
 db = SQLAlchemy(app)
 login_manager = LoginManager(app)
@@ -61,23 +63,9 @@ with app.app_context():
 def normalize_plate(value):
     return re.sub(r"[^A-Z0-9]", "", (value or "").upper())
 
-# Load models once per Render process. A lock prevents concurrent model calls
-# from multiple browser sessions from corrupting inference state.
+# Serialize frame processing within this Render process.
+# AI inference itself runs on the separate Kaggle service.
 _model_lock = threading.RLock()
-_models = None
-def get_models():
-    global _models
-    with _model_lock:
-        if _models is None:
-            vehicle_path = MODEL_DIR / "yolo11n.pt"
-            plate_path = MODEL_DIR / "best.pt"
-            if not vehicle_path.exists() or not plate_path.exists():
-                raise RuntimeError("Model files missing. Place yolo11n.pt and best.pt in the models folder.")
-            vehicle_model = YOLO(str(vehicle_path))
-            plate_model = YOLO(str(plate_path))
-            reader = easyocr.Reader(["en"], gpu=False, verbose=False)
-            _models = (vehicle_model, plate_model, reader)
-        return _models
 
 def store_image(user_id, event_id, field, image):
     user_folder = UPLOAD_DIR / str(user_id)
@@ -91,64 +79,109 @@ def store_image(user_id, event_id, field, image):
     return f"{user_id}/{filename}"
 
 def run_frame_inference(frame, user):
-    vehicle_model, plate_model, reader = get_models()
-    # Run vehicle detector first. If it finds no vehicle, skip plate/OCR work.
-    vehicle_results = vehicle_model.predict(frame, conf=0.45, classes=[2, 3, 5, 7], imgsz=640, verbose=False)
-    if not vehicle_results or vehicle_results[0].boxes is None or len(vehicle_results[0].boxes) == 0:
+    if not AI_API_URL or not AI_API_KEY:
+        raise RuntimeError("AI_API_URL and AI_API_KEY must be configured in Render environment variables.")
+
+    ok, encoded = cv2.imencode(
+        ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 88]
+    )
+    if not ok:
+        raise RuntimeError("Could not encode camera frame.")
+
+    response = requests.post(
+        AI_API_URL,
+        files={"image": ("frame.jpg", encoded.tobytes(), "image/jpeg")},
+        headers={
+            "X-AI-API-Key": AI_API_KEY,
+            "ngrok-skip-browser-warning": "true",
+        },
+        timeout=90,
+    )
+    response.raise_for_status()
+
+    try:
+        ai_result = response.json()
+    except ValueError as exc:
+        raise RuntimeError("AI server returned an invalid response.") from exc
+
+    if ai_result.get("status") != "success":
+        raise RuntimeError(ai_result.get("error", "AI inference failed."))
+
+    vehicle_count = int(ai_result.get("vehicle_count", 0))
+    plate_count = int(ai_result.get("plate_count", 0))
+    best_plate = ai_result.get("best_plate")
+
+    if vehicle_count == 0:
         return {"detected": False, "message": "No vehicle detected in this frame."}
 
-    plate_results = plate_model.predict(frame, conf=0.40, imgsz=640, verbose=False)
-    if not plate_results or plate_results[0].boxes is None or len(plate_results[0].boxes) == 0:
-        return {"detected": True, "plate_found": False, "message": "Vehicle detected; no plate found."}
+    if plate_count == 0:
+        return {"detected": True, "plate_found": False,
+                "message": "Vehicle detected; no plate found."}
 
-    boxes = plate_results[0].boxes
-    best_idx = int(np.argmax(boxes.conf.cpu().numpy()))
-    x1, y1, x2, y2 = [int(v) for v in boxes.xyxy[best_idx].cpu().numpy().tolist()]
+    if not isinstance(best_plate, dict):
+        return {"detected": True, "plate_found": True, "recognized": False,
+                "message": "Plate detected but OCR could not confidently read it."}
+
+    plate = normalize_plate(best_plate.get("cleaned_text", ""))
+    if len(plate) < 6:
+        return {"detected": True, "plate_found": True, "recognized": False,
+                "message": "Plate detected but OCR could not confidently read it."}
+
+    box = best_plate.get("box")
+    if not isinstance(box, list) or len(box) != 4:
+        return {"detected": True, "plate_found": True, "recognized": False,
+                "message": "AI server returned invalid plate coordinates."}
+
+    try:
+        x1, y1, x2, y2 = [int(value) for value in box]
+    except (TypeError, ValueError):
+        return {"detected": True, "plate_found": True, "recognized": False,
+                "message": "AI server returned invalid plate coordinates."}
+
     h, w = frame.shape[:2]
     x1, y1 = max(0, x1), max(0, y1)
     x2, y2 = min(w, x2), min(h, y2)
     crop = frame[y1:y2, x1:x2]
     if crop.size == 0:
-        return {"detected": True, "plate_found": False, "message": "Plate crop was empty."}
-
-    enlarged = cv2.resize(crop, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
-    ocr_rows = reader.readtext(enlarged, detail=1, paragraph=False,
-                               allowlist="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
-    candidates = []
-    for row in ocr_rows:
-        text = normalize_plate(row[1])
-        confidence = float(row[2])
-        if len(text) >= 6 and confidence >= 0.20:
-            candidates.append((text, confidence))
-    plate = max(candidates, key=lambda x: x[1])[0] if candidates else ""
-    if not plate:
         return {"detected": True, "plate_found": True, "recognized": False,
-                "message": "Plate detected but OCR could not confidently read it."}
+                "message": "Plate crop was empty."}
 
     target = normalize_plate(user.target_plate)
     exact_match = bool(user.monitoring and target and plate == target)
 
     # Avoid saving the same plate repeatedly from consecutive frame uploads.
-    recent = VehicleEvent.query.filter_by(user_id=user.id, registration_normalized=plate).order_by(
-        VehicleEvent.event_time.desc()).first()
+    recent = VehicleEvent.query.filter_by(
+        user_id=user.id, registration_normalized=plate
+    ).order_by(VehicleEvent.event_time.desc()).first()
     now = datetime.now(timezone.utc)
-    if recent and (now - recent.event_time.replace(tzinfo=timezone.utc)).total_seconds() < 12:
-        return {"detected": True, "plate_found": True, "recognized": True,
-                "plate": plate, "target_match": exact_match, "saved": False,
-                "message": "Plate recognized; repeat event suppressed."}
+    if recent:
+        recent_time = recent.event_time
+        if recent_time.tzinfo is None:
+            recent_time = recent_time.replace(tzinfo=timezone.utc)
+        if (now - recent_time).total_seconds() < 12:
+            return {"detected": True, "plate_found": True, "recognized": True,
+                    "plate": plate, "target_match": exact_match, "saved": False,
+                    "message": "Plate recognized; repeat event suppressed."}
 
-    event = VehicleEvent(user_id=user.id, registration_number=plate,
-                         registration_normalized=plate, event_time=now,
-                         camera_id="User browser camera", status="recognized",
-                         target_match=exact_match)
+    event = VehicleEvent(
+        user_id=user.id,
+        registration_number=plate,
+        registration_normalized=plate,
+        event_time=now,
+        camera_id="User browser camera",
+        status="recognized",
+        target_match=exact_match,
+    )
     db.session.add(event)
     db.session.flush()
     event.vehicle_image = store_image(user.id, event.id, "vehicle", frame)
     event.plate_image = store_image(user.id, event.id, "plate", crop)
     db.session.commit()
+
     return {"detected": True, "plate_found": True, "recognized": True,
             "plate": plate, "target_match": exact_match, "saved": True,
             "event_id": event.id, "message": f"Saved actual camera event: {plate}."}
+
 
 @app.get("/")
 def home():
@@ -246,7 +279,11 @@ def process_frame():
     except Exception as exc:
         db.session.rollback()
         app.logger.exception("Frame processing failed")
-        return jsonify(ok=False, error=f"Frame processing failed: {str(exc)[:240]}"), 500
+        if isinstance(exc, requests.RequestException):
+            detail = "Could not reach the AI server. Check that Kaggle and ngrok are running and AI_API_URL is current."
+        else:
+            detail = str(exc)[:240]
+        return jsonify(ok=False, error=f"Frame processing failed: {detail}"), 500
 
 @app.get("/event-image/<int:event_id>/<field>")
 @login_required

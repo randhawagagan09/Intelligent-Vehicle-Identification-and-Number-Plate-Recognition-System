@@ -185,8 +185,6 @@ def run_frame_inference(frame, user):
 
 @app.get("/")
 def home():
-    if current_user.is_authenticated:
-        return redirect(url_for("dashboard"))
     return redirect(url_for("login"))
 
 @app.route("/register", methods=["GET", "POST"])
